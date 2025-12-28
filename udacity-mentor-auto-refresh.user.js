@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Udacity Mentor Dashboard - Auto Refresh Queues
 // @namespace    local
-// @version      1.0.4
+// @version      1.0.5
 // @description  Refresh Reviews & Questions queues every 5 minutes until Reviews refresh is no longer available (review assigned / out of queue).
 // @match        https://mentor-dashboard.udacity.com/*
 // @run-at       document-idle
@@ -12,18 +12,20 @@
 (function () {
   "use strict";
 
-  const SCRIPT_VERSION = "1.0.4";
+  const SCRIPT_VERSION = "1.0.5";
   const REFRESH_EVERY_MS = 5 * 60 * 1000; // 5 minutes
   const START_DELAY_MS = 2500;
   const SHOW_BADGE = true; // set to false if you don't want any on-page indicator
   const STOP_REASON_REVIEWS_REFRESH_MISSING =
     "Stopping: Reviews refresh button is no longer available (likely assigned a review / out of queue).";
   const STOP_MISSING_THRESHOLD = 3; // consecutive checks before stopping (avoids transient DOM states)
+  const RESUME_CHECK_EVERY_MS = 2000; // while stopped, check whether Reviews refresh is back
   const STORAGE_KEY = "udacityMentorAutoRefresh";
   const STORAGE_VERSION = 1;
 
   let timeoutId = null;
   let observer = null;
+  let resumeIntervalId = null;
   let stopped = false;
   let lastRunAtMs = null;
   let nextRunAtMs = null;
@@ -68,6 +70,7 @@
       const data = JSON.parse(raw);
       if (!data || data.v !== STORAGE_VERSION) return;
 
+      if (typeof data.stopped === "boolean") stopped = data.stopped;
       if (typeof data.lastRunAtMs === "number") lastRunAtMs = data.lastRunAtMs;
       if (typeof data.nextRunAtMs === "number") nextRunAtMs = data.nextRunAtMs;
       if (typeof data.reviewsRefreshSeenOnce === "boolean")
@@ -86,6 +89,7 @@
         JSON.stringify({
           v: STORAGE_VERSION,
           savedAt: Date.now(),
+          stopped,
           lastRunAtMs,
           nextRunAtMs,
           reviewsRefreshSeenOnce,
@@ -158,6 +162,37 @@
     if (!btn) return true;
     if (btn.disabled) return true;
     return normalizeText(btn.getAttribute("aria-disabled")) === "true";
+  }
+
+  function getEnabledReviewsRefreshButton() {
+    const btn = findRefreshButtonForQueue("Reviews");
+    if (!btn) return null;
+    if (isButtonDisabled(btn)) return null;
+    return btn;
+  }
+
+  function maybeResume(reason) {
+    if (!stopped) return false;
+    if (!isOnTargetRoute()) return false;
+
+    const reviewsBtn = getEnabledReviewsRefreshButton();
+    if (!reviewsBtn) return false;
+
+    stopped = false;
+    reviewsRefreshSeenOnce = true;
+    missingReviewsStreak = 0;
+
+    nextRunAtMs = Date.now() + 750;
+    renderBadge(`Resumed (${reason})`);
+    console.log(`[auto-refresh][${nowStamp()}] Resumed (${reason}).`);
+    persistState();
+    scheduleNextTick();
+
+    if (resumeIntervalId !== null) {
+      clearInterval(resumeIntervalId);
+      resumeIntervalId = null;
+    }
+    return true;
   }
 
   function findRefreshButtonForQueue(queueLabel) {
@@ -233,10 +268,6 @@
       clearTimeout(timeoutId);
       timeoutId = null;
     }
-    if (observer) {
-      observer.disconnect();
-      observer = null;
-    }
 
     console.log(`[auto-refresh][${nowStamp()}] ${reason}`);
     renderBadge(reason);
@@ -246,6 +277,13 @@
       document.title = `[STOPPED] ${document.title.replace(/^\[STOPPED\]\s*/, "")}`;
     } catch {
       // ignore
+    }
+
+    // Keep watching for when you re-enter the queue (Reviews refresh comes back).
+    if (resumeIntervalId === null) {
+      resumeIntervalId = window.setInterval(() => {
+        maybeResume("queue re-entered");
+      }, RESUME_CHECK_EVERY_MS);
     }
   }
 
@@ -277,7 +315,7 @@
   }
 
   function start() {
-    if (timeoutId !== null || stopped) return;
+    if (timeoutId !== null) return;
     if (!isOnTargetRoute()) {
       renderBadge("Not active on this page");
       return;
@@ -294,13 +332,21 @@
     // If there was an existing schedule, keep it across reloads; otherwise schedule initial tick.
     if (typeof nextRunAtMs !== "number") nextRunAtMs = Date.now() + START_DELAY_MS;
     if (nextRunAtMs <= Date.now()) nextRunAtMs = Date.now() + 750; // run soon if overdue
-    renderBadge("Scheduled");
+    renderBadge(stopped ? "Paused (waiting for queue)" : "Scheduled");
     persistState();
-    scheduleNextTick();
+    if (!stopped) scheduleNextTick();
+    else if (resumeIntervalId === null) {
+      resumeIntervalId = window.setInterval(() => {
+        maybeResume("queue re-entered");
+      }, RESUME_CHECK_EVERY_MS);
+    }
 
     // Stop quickly if the page updates and removes/locks the reviews refresh button.
     observer = new MutationObserver(() => {
-      if (stopped) return;
+      if (stopped) {
+        maybeResume("DOM update");
+        return;
+      }
       if (shouldStop()) stop(STOP_REASON_REVIEWS_REFRESH_MISSING);
     });
     observer.observe(document.documentElement, { childList: true, subtree: true });
